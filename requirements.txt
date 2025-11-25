@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+psycopg2-binary
+pandas
+gspread
+oauth2client
+tensorflow
+scikit-learn
+nltk
+numpy
+joblib
