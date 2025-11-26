@@ -8,17 +8,14 @@ from oauth2client.service_account import ServiceAccountCredentials
 from tensorflow.keras.models import load_model
 from tensorflow.keras.preprocessing.sequence import pad_sequences
 import pickle
+import joblib
+from sklearn.preprocessing import LabelEncoder
 import re
 import nltk
 from nltk.corpus import stopwords
 import smtplib
 from email.mime.text import MIMEText
 import logging
-
-import sys
-# allow importing local scripts when running from project root
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'scripts'))
-from classifier_utils import classify_text
 
 nltk.download('stopwords')
 stop_words = set(stopwords.words('english'))
@@ -48,9 +45,36 @@ scope = ["https://spreadsheets.google.com/feeds","https://www.googleapis.com/aut
 creds = ServiceAccountCredentials.from_json_keyfile_name("creds/credentials.json", scope)
 client = gspread.authorize(creds)
 
-# ---------------- ML Model ----------------
+# ---------------- ML Models ----------------
+logging.info("Loading models...")
+# try load sklearn TF-IDF + SVM model (preferred)
+svm_model = None
+tfidf_vect = None
+svm_label_encoder = None
+if os.path.exists('models/svm_tfidf.joblib') and os.path.exists('models/tfidf_vectorizer.joblib'):
+    try:
+        tfidf_vect = joblib.load('models/tfidf_vectorizer.joblib')
+        svm_model = joblib.load('models/svm_tfidf.joblib')
+        svm_label_encoder = joblib.load('models/label_encoder.joblib')
+        logging.info('Loaded SVM TF-IDF model and vectorizer')
+    except Exception:
+        logging.exception('Failed to load SVM TF-IDF model; will fall back to Keras model')
 
-# model/tokenizer loading is handled by classifier_utils when needed
+# fallback to Keras model if SVM not available
+keras_model = None
+tokenizer = None
+label_encoder = None
+if svm_model is None:
+    try:
+        keras_model = load_model("ml_model/feedback_model.h5")
+        with open("ml_model/tokenizer.pickle", "rb") as f:
+            tokenizer = pickle.load(f)
+        # NOTE: label encoders for SVM are saved under models/; Keras label encoder is loaded below if needed
+        logging.info('Loaded Keras model and tokenizer')
+    except Exception:
+        logging.exception('Failed to load fallback Keras model')
+with open("ml_model/label_encoder.pickle", "rb") as f:
+    label_encoder = pickle.load(f)
 
 # ---------------- Response Dataset ----------------
 response_df = pd.read_csv("data/response_dataset.csv")
@@ -72,19 +96,55 @@ def send_email(to_email, feedback_category):
             server.send_message(msg)
         logging.info(f"Email sent to {to_email}")
         print(f"📧 Email sent to {to_email}")
-        return True
     except Exception as e:
         logging.exception(f"Failed to send email to {to_email}: {e}")
         print(f"❌ Failed to send email to {to_email}: {e}")
-        return False
 
 def classify_feedback(text):
-    # use shared classifier utility (includes keyword overrides)
-    try:
-        return classify_text(text)
-    except Exception:
-        # fallback: return 'Suggestion' if classification fails
-        return 'Suggestion'
+    text_raw = str(text)
+    text = text_raw.lower()
+    text = re.sub(r'[^a-zA-Z0-9\s]', ' ', text)
+    text = ' '.join([w for w in text.split() if w not in stop_words])
+
+    # Rule-based keyword classifier for common short phrases
+    NEGATIVE_KEYWORDS = ['issue', 'problem', 'bad', 'slow', 'disconnect', 'disconnecting', 'drop',
+                        'fail', 'error', 'broken', 'not working', 'down', 'crash', 'delay', 'lag']
+    POSITIVE_KEYWORDS = ['good', 'great', 'excellent', 'perfect', 'satisfied', 'happy', 'fast', 'quick',
+                        'smooth', 'helpful', 'polite', 'affordable', 'consistent', 'enjoy']
+
+    # Check negative keywords
+    if any(kw in text for kw in NEGATIVE_KEYWORDS):
+        return 'Negative'
+    
+    # Check positive keywords
+    if any(kw in text for kw in POSITIVE_KEYWORDS):
+        return 'Positive'
+
+    # Prefer SVM TF-IDF if available
+    if svm_model is not None and tfidf_vect is not None:
+        try:
+            vec = tfidf_vect.transform([text])
+            pred = svm_model.predict(vec)[0]
+            if svm_label_encoder is not None:
+                return svm_label_encoder.inverse_transform([pred])[0]
+            else:
+                # If label encoder not present, try to map numeric to string safely
+                return str(pred)
+        except Exception:
+            logging.exception('SVM prediction failed, falling back to Keras')
+
+    # Fallback to Keras model if available
+    if keras_model is not None and tokenizer is not None and label_encoder is not None:
+        try:
+            seq = tokenizer.texts_to_sequences([text])
+            pad_seq = pad_sequences(seq, maxlen=100, padding='post')
+            pred = np.argmax(keras_model.predict(pad_seq), axis=-1)[0]
+            return label_encoder.inverse_transform([pred])[0]
+        except Exception:
+            logging.exception('Keras prediction failed')
+
+    # Final fallback
+    return 'Neutral'
 
 # ---------------- Processing ----------------
 def process_all():
@@ -92,50 +152,42 @@ def process_all():
     data = pd.DataFrame(sheet.get_all_records())
     print("Sheet columns:", data.columns.tolist())
     print("Number of rows in sheet:", len(data))
-
-    # --- Robust column detection ---
-    cols = [str(c) for c in data.columns]
-    def find_col(key_words):
-        for c in cols:
-            lc = c.lower()
-            for w in key_words:
-                if w in lc:
-                    return c
+    
+    # Detect column names (case-insensitive, substring matching)
+    def find_col(candidates):
+        lc_cols = {col.lower(): col for col in data.columns}
+        for cand in candidates:
+            if cand.lower() in lc_cols:
+                return lc_cols[cand.lower()]
+            for col in data.columns:
+                if cand.lower() in col.lower():
+                    return col
         return None
-
-    email_key = find_col(['email', 'e-mail'])
-    name_key = find_col(['name'])
-    timestamp_key = find_col(['timestamp', 'time'])
-    feedback_key = find_col(['feedback', 'comment', 'response', 'suggestion', 'thank', 'further'])
-
-    # fallback: if feedback_key not found, pick the last non-empty column excluding email/name/timestamp
-    if feedback_key is None:
-        for c in reversed(cols):
-            if c not in (email_key, name_key, timestamp_key) and c.strip() != '':
-                feedback_key = c
-                break
-
-    print(f"Detected columns -> email: {email_key}, name: {name_key}, feedback: {feedback_key}, timestamp: {timestamp_key}")
-
+    
+    email_key = find_col(['Email address', 'Email', 'email'])
+    name_key = find_col(['Name', 'name', 'your name'])
+    feedback_key = find_col(['Thank you', 'Feedback', 'feedback', 'comments'])
+    timestamp_key = find_col(['Timestamp', 'timestamp', 'time', 'submitted'])
+    
+    print(f"Detected columns -> Email: {email_key}, Name: {name_key}, Feedback: {feedback_key}, Timestamp: {timestamp_key}")
+    
     for index, row in data.iterrows():
         try:
             print(f"Processing row {index}: {row.to_dict()}")
             if email_key and feedback_key:
-                email_val = row.get(email_key, '')
-                feedback_val = row.get(feedback_key, '')
-                print(f"Checking for duplicate: email={email_val}, feedback={feedback_val}")
-                cursor.execute("SELECT * FROM feedback WHERE email=%s AND feedback=%s", (email_val, feedback_val))
+                print(f"Checking for duplicate: email={row[email_key]}, feedback={row[feedback_key]}")
+                cursor.execute("SELECT * FROM feedback WHERE email=%s AND feedback=%s", (row[email_key], row[feedback_key]))
                 if cursor.fetchone() is None:
                     if name_key and timestamp_key:
                         cursor.execute("""
                             INSERT INTO feedback (name, email, feedback, timestamp, category, response_sent)
                             VALUES (%s, %s, %s, %s, %s, %s)
-                        """, (row.get(name_key, 'Unknown'), email_val, feedback_val, row.get(timestamp_key, 'Unknown'), None, False))
+                        """, (row[name_key], row[email_key], row[feedback_key], row[timestamp_key], None, False))
                     else:
                         cursor.execute("""
                             INSERT INTO feedback (name, email, feedback, timestamp, category, response_sent)
                             VALUES (%s, %s, %s, %s, %s, %s)
-                        """, ('Unknown', email_val, feedback_val, 'Unknown', None, False))
+                        """, ('Unknown', row[email_key], row[feedback_key], 'Unknown', None, False))
                     conn.commit()
                     print(f"Inserted new feedback from {row.get(name_key, 'Unknown')} to {row[email_key]}")
                     logging.info(f"Inserted new feedback from {row.get(name_key, 'Unknown')} to {row[email_key]}")
@@ -159,14 +211,11 @@ def process_all():
         conn.commit()
         print(f"Classified as: {category}")
         logging.info(f"Classified feedback ID {feedback_id} as {category}")
-        sent_ok = send_email(email, category)
-        if sent_ok:
-            cursor.execute("UPDATE feedback SET response_sent=True WHERE id=%s", (feedback_id,))
-            conn.commit()
-            print(f"Marked response_sent=True for ID {feedback_id}")
-            logging.info(f"Marked response_sent=True for ID {feedback_id}")
-        else:
-            logging.warning(f"Email failed for feedback ID {feedback_id}; left response_sent=False for retry")
+        send_email(email, category)
+        cursor.execute("UPDATE feedback SET response_sent=True WHERE id=%s", (feedback_id,))
+        conn.commit()
+        print(f"Marked response_sent=True for ID {feedback_id}")
+        logging.info(f"Marked response_sent=True for ID {feedback_id}")
     print("✅ Cycle completed.")
     logging.info("Cycle completed.")
 
